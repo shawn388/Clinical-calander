@@ -7,11 +7,32 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import pdfplumber
 
-PARSER_VERSION = '2.0.1'
+PARSER_VERSION = '2.0.2'
 WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 MONTHS = {datetime(2000, m, 1).strftime('%B').lower(): m for m in range(1, 13)}
 TIME = re.compile(r'^\d{1,2}:\d{2}$')
-DATE_CELL = re.compile(r'^(?:([A-Za-z]+)\s+)?(\d{1,2})$')
+DATE_CELL = re.compile(r'^(?:([A-Za-z]+)\s+)?(\d{1,2})(?:,\s*(20\d{2}|\d{2}))?$')
+MONTH_PATTERN = '|'.join(MONTHS)
+EXPLICIT_RANGE = re.compile(
+    rf'({MONTH_PATTERN}),\s*(20\d{{2}})\s*[-–—]\s*({MONTH_PATTERN}),\s*(20\d{{2}})', re.I
+)
+LEGACY_RANGE = re.compile(
+    rf'({MONTH_PATTERN})(?:\s*[-–—]\s*({MONTH_PATTERN}))?(?:\s*,\s*|\s+)(20\d{{2}})', re.I
+)
+# Secondary text cannot confer schedule authority. Only these known
+# metadata forms may appear beside the primary heading and site.
+PERIOD_LABEL = re.compile(
+    r'^\s*(?:(?:report(?:ing)?|calendar|schedule|export|coverage)\s+)?'
+    r'(?:period|date(?:\s+range)?|dates|range|window|month\s+range|months|coverage|from|through|to|calendar|schedule)'
+    r'(?:\s*\((?:MM/YYYY|YYYY-MM|M/YY|M/YYYY|MM/YY|YYYY/MM)\))?\s*[:=]\s*', re.I
+)
+ARCHIVE_TAG = re.compile(rf'Archive label:\s*(?:{MONTH_PATTERN})', re.I)
+GENERATED_LABEL = re.compile(
+    r'Calendar generated on (\d{1,2}/\d{1,2}/\d{4}) at (\d{1,2}:\d{2} [AP]M)\.?', re.I
+)
+GENERATED_MARKER = re.compile(r'^Calendar generated\b', re.I)
+SITE_MARKER = re.compile(r'\bRicky Rescue\s*[-–—]\s*', re.I)
+SITE = re.compile(r'Brewster Ambulance Service (Lee County|Collier)', re.I)
 ZONE = ZoneInfo('America/New_York')
 
 class ParseFailure(Exception):
@@ -44,6 +65,20 @@ def column(x, bounds):
             return i
     return None
 
+def printed_window(line):
+    explicit = EXPLICIT_RANGE.fullmatch(line.strip())
+    if explicit:
+        return (MONTHS[explicit[1].lower()], int(explicit[2]),
+                MONTHS[explicit[3].lower()], int(explicit[4]))
+    legacy = LEGACY_RANGE.fullmatch(line.strip())
+    if legacy:
+        first = MONTHS[legacy[1].lower()]
+        last = MONTHS[(legacy[2] or legacy[1]).lower()]
+        year = int(legacy[3])
+        return (first, year, last, year + (last < first))
+    return None
+
+
 def page_calendar(page, number, filename):
     words = page.extract_words(x_tolerance=2, y_tolerance=2)
     if not words:
@@ -59,16 +94,39 @@ def page_calendar(page, number, filename):
         raise ParseFailure('CALENDAR_GEOMETRY', 'Irregular seven-column grid', page=number)
     bounds = [centers[0] - pitch/2] + [(a+b)/2 for a,b in zip(centers, centers[1:])] + [centers[-1]+pitch/2]
     heading = text([w for w in words if w['top'] < header[0]['top']])
-    years = re.findall(r'\b(20\d{2})\b', heading)
-    if len(set(years)) != 1:
-        raise ParseFailure('INVALID_DATE', 'Heading must identify one year', page=number)
-    year = int(years[0])
-    heading_months = [MONTHS[m.lower()] for m in re.findall(r'\b('+'|'.join(MONTHS)+r')\b', heading, re.I)]
-    if not heading_months or len(heading_months) > 2:
-        raise ParseFailure('INVALID_DATE', 'No unambiguous printed month window', page=number)
-    first_month,final_month = heading_months[0],heading_months[-1]
+    heading_lines = heading.splitlines()
+    # The range must come from one recognized line. Do not combine tokens
+    # across titles, archive labels, or a partially recognized range.
+    windows = [(i, window) for i, line in enumerate(heading_lines)
+               if (window := printed_window(line)) is not None]
+    if len(windows) != 1:
+        raise ParseFailure('INVALID_DATE', 'Heading must identify one unambiguous month window', page=number)
+    primary, window = windows[0]
+    first_month,year,final_month,final_year = window
+    if final_year != year + (final_month < first_month):
+        raise ParseFailure('INVALID_DATE', 'Invalid explicit month window', page=number)
+    for i, line in enumerate(heading_lines):
+        if i == primary:
+            continue
+        label = PERIOD_LABEL.match(line)
+        if label:
+            # A second coverage declaration must independently agree. Do
+            # not infer unsupported dates or let the first heading win.
+            if printed_window(line[label.end():]) != window:
+                raise ParseFailure('INVALID_DATE', 'Conflicting or unsupported labelled reporting period', page=number)
+            continue
+        trimmed = line.strip()
+        # Planner's standalone Month label immediately precedes the weekday
+        # header. Match only that inert label in its observed grid position.
+        if trimmed == 'Month' and i == len(heading_lines) - 1 and i > primary:
+            continue
+        if (SITE_MARKER.match(trimmed) or trimmed.casefold() == 'ricky rescue' or
+                ARCHIVE_TAG.fullmatch(trimmed) or GENERATED_LABEL.fullmatch(trimmed)):
+            continue
+        # An unfamiliar title may specify alternative coverage in any date
+        # notation. Queue for review instead of guessing and cancelling shifts.
+        raise ParseFailure('INVALID_DATE', 'Unrecognized secondary heading makes coverage ambiguous', page=number)
     first_allowed = date(year, first_month, 1)
-    final_year = year + (final_month < first_month)
     after_allowed = date(final_year + (final_month == 12), final_month % 12 + 1, 1)
     name_window = re.search(r'-(20\d{2})(\d{2})-(20\d{2})(\d{2})\.pdf$', filename, re.I)
     filename_end_semantics = 'not_supplied'
@@ -82,10 +140,19 @@ def page_calendar(page, number, filename):
             filename_end_semantics = 'exclusive_month'
         else:
             raise ParseFailure('INVALID_DATE', 'Filename and printed window disagree', page=number)
-    location = next((r for r in heading.splitlines() if re.search(r'Ricky Rescue\s*-',r,re.I)), '')
-    location = re.sub(r'^.*?Ricky Rescue\s*-\s*', '', location, flags=re.I)
-    if not re.fullmatch(r'Brewster Ambulance Service (Lee County|Collier)', location, re.I):
-        raise ParseFailure('UNKNOWN_LOCATION', 'Unrecognized printed site', page=number)
+    sites = set()
+    for line in heading_lines:
+        markers = list(SITE_MARKER.finditer(line))
+        if not markers:
+            continue
+        parsed_site = SITE.fullmatch(line[markers[0].end():].strip()) if len(markers) == 1 else None
+        if not parsed_site:
+            raise ParseFailure('UNKNOWN_LOCATION', 'Unrecognized or ambiguous printed site', page=number)
+        county = 'Lee County' if parsed_site[1].casefold() == 'lee county' else 'Collier'
+        sites.add('Brewster Ambulance Service ' + county)
+    if len(sites) != 1:
+        raise ParseFailure('UNKNOWN_LOCATION', 'Expected one distinct printed site', page=number)
+    location = next(iter(sites))
     weeks, grid_rows, previous = [], [], None
     for row in rows:
         if row[0]['top'] <= header[0]['top'] + 2:
@@ -98,6 +165,10 @@ def page_calendar(page, number, filename):
         strings = [' '.join(w['text'] for w in cell) for cell in cells]
         matches = [DATE_CELL.fullmatch(s) for s in strings]
         if sum(m is not None for m in matches) < 4:
+            if previous is None:
+                # Until the first dated week has been validated, arbitrary
+                # text can still be a competing printed coverage claim.
+                raise ParseFailure('INVALID_DATE', 'Unexpected text before the first dated week', page=number)
             continue
         if not all(matches):
             raise ParseFailure('INVALID_DATE', 'Incomplete date row', page=number, raw_text=' | '.join(strings))
@@ -117,6 +188,8 @@ def page_calendar(page, number, filename):
                     candidate = date(year + (month < first_month), month, day)
                 except ValueError as exc:
                     raise ParseFailure('INVALID_DATE', str(exc), page=number)
+            if m[3] and (not explicit or int(m[3]) != (candidate.year if len(m[3]) == 4 else candidate.year % 100)):
+                raise ParseFailure('INVALID_DATE', 'Printed day year conflicts with calendar', page=number, raw_text=strings[c])
             if candidate.weekday() != (c + 6) % 7 or not first_allowed <= candidate < after_allowed:
                 raise ParseFailure('INVALID_DATE', 'Date conflicts with weekday/window', page=number, raw_text=strings[c])
             dates.append(candidate)
@@ -124,7 +197,10 @@ def page_calendar(page, number, filename):
         weeks.append({'top': row[0]['top'], 'bottom':max(w['bottom'] for w in row), 'dates':dates})
     if not weeks:
         raise ParseFailure('INVALID_DATE', 'No validated week rows', page=number)
-    footer = min([w['top'] for w in words if w['text'] == 'generated'] or [page.height])
+    footer = min([row[0]['top'] for row in rows
+                  if row[0]['top'] > weeks[-1]['bottom']
+                  and GENERATED_LABEL.fullmatch(' '.join(w['text'] for w in row))]
+                 or [page.height])
     anchors = []
     for row in rows:
         for i,w in enumerate(row):
@@ -241,21 +317,39 @@ def parse_pdf(data, filename=''):
             raise ParseFailure('PAGE_LIMIT','Calendar must contain 1-10 pages')
         for number,page in enumerate(pdf.pages,1):
             try:
-                stamp=re.search(r'Calendar generated on (\d{1,2}/\d{1,2}/\d{4}) at (\d{1,2}:\d{2} [AP]M)',page.extract_text() or '')
-                if not stamp:
+                claims=[line.strip() for line in (page.extract_text() or '').splitlines()
+                        if GENERATED_MARKER.match(line.strip())]
+                if not claims:
                     raise ParseFailure('SOURCE_VERSION','Missing printed generation timestamp',page=number)
-                try:
-                    published=datetime.strptime(stamp[1]+' '+stamp[2],'%m/%d/%Y %I:%M %p').replace(tzinfo=ZONE)
-                except ValueError as exc:
-                    raise ParseFailure('SOURCE_VERSION','Invalid publication date/time',page=number) from exc
-                if published.replace(fold=1).utcoffset()!=published.replace(fold=0).utcoffset():
-                    raise ParseFailure('SOURCE_VERSION','Ambiguous/nonexistent publication clock time',page=number)
+                times=set()
+                for claim in claims:
+                    stamp=GENERATED_LABEL.fullmatch(claim)
+                    if not stamp:
+                        raise ParseFailure('SOURCE_VERSION','Malformed generation timestamp',page=number)
+                    try:
+                        observed=datetime.strptime(stamp[1]+' '+stamp[2],'%m/%d/%Y %I:%M %p').replace(tzinfo=ZONE)
+                    except ValueError as exc:
+                        raise ParseFailure('SOURCE_VERSION','Invalid publication date/time',page=number) from exc
+                    if observed.replace(fold=1).utcoffset()!=observed.replace(fold=0).utcoffset():
+                        raise ParseFailure('SOURCE_VERSION','Ambiguous/nonexistent publication clock time',page=number)
+                    times.add(observed)
+                if len(times)!=1:
+                    raise ParseFailure('SOURCE_VERSION','Page has conflicting generation timestamps',page=number)
+                published=next(iter(times))
                 generated.append(published.isoformat())
                 s,e,u,c,g=page_calendar(page,number,filename)
                 shifts.extend(s);errors.extend(e);unresolved.extend(u);coverage.append(c);grid.extend(g)
             except ParseFailure as exc:
                 errors.append(exc.as_dict());unresolved.append(exc.as_dict())
         page_count=len(pdf.pages)
+    if len({c['location'] for c in coverage}) > 1:
+        issue = dict(category='UNKNOWN_LOCATION', reason='Pages disagree on printed site')
+        errors.append(issue)
+        unresolved.append(issue)
+    if len({tuple(c['printed_month_window']) for c in coverage}) > 1:
+        issue = dict(category='INVALID_DATE', reason='Pages disagree on printed month window')
+        errors.append(issue)
+        unresolved.append(issue)
     identities=set()
     if len(set(generated))!=1:
         errors.append(dict(category='SOURCE_VERSION',reason='Pages disagree on generation timestamp'))
