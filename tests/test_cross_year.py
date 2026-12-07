@@ -13,7 +13,7 @@ WEEK = ('Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday')
 def fixture(heading=HEADER, end=date(2027, 1, 2), location='Lee County',
             empty=False, january_label='January 1, 27', broken_day=False,
             second_heading=None, second_site=None, pages_sites=None,
-            pages=None):
+            pages=None, grid_label=None, grid_gap=None):
     stream = BytesIO()
     canvas = Canvas(stream, pagesize=(850, 650))
     plan = pages or [(site, heading, date(2026, 11, 29), end) for site in pages_sites or [location]]
@@ -25,8 +25,12 @@ def fixture(heading=HEADER, end=date(2027, 1, 2), location='Lee County',
             canvas.drawString(20, 606, second_heading)
         if second_site:
             canvas.drawString(20, 605, 'Ricky Rescue - Brewster Ambulance Service ' + second_site)
+        if grid_label:
+            canvas.drawString(20, 598, grid_label)
         for col, label in enumerate(WEEK):
             canvas.drawCentredString(75+col*110, 590, label)
+        if grid_gap:
+            canvas.drawString(20, 579, grid_gap)
         d = page_start
         while d <= page_end:
             col, week = (d.weekday()+1)%7, (d-page_start).days//7
@@ -68,6 +72,46 @@ class CrossYearTest(unittest.TestCase):
         self.assertTrue(result['coverage_complete'], result['errors'])
         self.assertEqual(result['shifts'], [])
         self.assertEqual(result['coverage'][0]['location'], 'Brewster Ambulance Service Collier')
+
+    def test_vendor_month_grid_label_is_not_a_second_reporting_window(self):
+        for site, empty in [('Lee County', False), ('Collier', True)]:
+            with self.subTest(site=site):
+                r = parse_pdf(fixture(location=site, empty=empty, grid_label='Month'), NAME)
+                self.assertTrue(r['coverage_complete'], r['errors'])
+                self.assertEqual((r['coverage'][0]['start'], r['coverage'][0]['end']),
+                                 ('2026-11-29', '2027-01-02'))
+                self.assertEqual([s['date'] for s in r['shifts']],
+                                 [] if empty else ['2026-12-09','2026-12-13','2027-01-01'])
+
+    def test_vendor_month_label_never_masks_an_additional_date_claim(self):
+        for args in [
+            dict(grid_label='Month: February 2027'),
+            dict(grid_label='Month February, 2027'),
+            dict(grid_label='Month', second_heading='Month'),
+            dict(grid_label='Month', second_heading='Schedule: Feb 2027 – Mar 2027'),
+            dict(grid_label='Month', second_heading='Report period (Feb 2027 – Mar 2027): '+HEADER),
+        ]:
+            with self.subTest(args=args):
+                r = parse_pdf(fixture(empty=True, **args), NAME)
+                self.assertFalse(r['coverage_complete'])
+                self.assertEqual(r['errors'][0]['category'], 'INVALID_DATE')
+                self.assertEqual((r['coverage'], r['shifts']), ([], []))
+
+    def test_no_coverage_from_unexplained_pre_date_row_text(self):
+        cases = [
+            ('Report period: February, 2027 – March, 2027', 'INVALID_DATE'),
+            ('Month', 'INVALID_DATE'),
+            ('02/2027 – 03/2027', 'INVALID_DATE'),
+            ('Calendar generated on 12/5/2026 at 1:00 AM', 'INVALID_DATE'),
+            ('Calendar generated on 12/9/2026 at 1:00 AM', 'SOURCE_VERSION'),
+        ]
+        for gap, category in cases:
+            for label in [None, 'Month']:
+                with self.subTest(gap=gap, label=label):
+                    r = parse_pdf(fixture(empty=True, grid_label=label, grid_gap=gap), NAME)
+                    self.assertFalse(r['coverage_complete'])
+                    self.assertEqual(r['errors'][0]['category'], category)
+                    self.assertEqual((r['coverage'], r['shifts']), ([], []))
 
     def test_same_year_still_complete(self):
         result = parse_pdf(fixture(heading=SAME_YEAR,end=date(2026,12,26)), 'fictional-202611-202612.pdf')

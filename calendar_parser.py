@@ -116,6 +116,10 @@ def page_calendar(page, number, filename):
                 raise ParseFailure('INVALID_DATE', 'Conflicting or unsupported labelled reporting period', page=number)
             continue
         trimmed = line.strip()
+        # Planner's standalone Month label immediately precedes the weekday
+        # header. Match only that inert label in its observed grid position.
+        if trimmed == 'Month' and i == len(heading_lines) - 1 and i > primary:
+            continue
         if (SITE_MARKER.match(trimmed) or trimmed.casefold() == 'ricky rescue' or
                 ARCHIVE_TAG.fullmatch(trimmed) or GENERATED_LABEL.fullmatch(trimmed)):
             continue
@@ -161,6 +165,10 @@ def page_calendar(page, number, filename):
         strings = [' '.join(w['text'] for w in cell) for cell in cells]
         matches = [DATE_CELL.fullmatch(s) for s in strings]
         if sum(m is not None for m in matches) < 4:
+            if previous is None:
+                # Until the first dated week has been validated, arbitrary
+                # text can still be a competing printed coverage claim.
+                raise ParseFailure('INVALID_DATE', 'Unexpected text before the first dated week', page=number)
             continue
         if not all(matches):
             raise ParseFailure('INVALID_DATE', 'Incomplete date row', page=number, raw_text=' | '.join(strings))
